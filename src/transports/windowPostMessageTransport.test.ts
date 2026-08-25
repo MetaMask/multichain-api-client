@@ -230,6 +230,24 @@ describe('WindowPostMessageTransport', () => {
     expect(notificationCallback).not.toHaveBeenCalled();
   });
 
+  it('should ignore messages with non-object data', async () => {
+    await transport.connect();
+
+    expect(() =>
+      messageHandler({
+        data: null,
+        origin: mockLocation.origin,
+      } as MessageEvent),
+    ).not.toThrow();
+
+    expect(() =>
+      messageHandler({
+        data: 'unrelated message',
+        origin: mockLocation.origin,
+      } as MessageEvent),
+    ).not.toThrow();
+  });
+
   it('should handle disconnection', async () => {
     await transport.connect();
     expect(transport.isConnected()).toBe(true);

@@ -93,6 +93,10 @@ export function getWindowPostMessageTransport(
 
       // Set up message listener
       messageListener = (event: MessageEvent) => {
+        if (!event.data || typeof event.data !== 'object') {
+          return;
+        }
+
         const { target, data } = event.data;
         if (target !== INPAGE || data?.name !== MULTICHAIN_SUBSTREAM_NAME || event.origin !== location.origin) {
           return;
