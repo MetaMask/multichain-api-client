@@ -56,7 +56,14 @@ export function getMultichainClient<T extends RpcApi = DefaultRpcApi>({
     }
 
     if (!connectionPromise) {
-      connectionPromise = transport.connect();
+      const promise = transport.connect().catch((error) => {
+        // Clear the cached promise so the next call can retry, unless it was already replaced
+        if (connectionPromise === promise) {
+          connectionPromise = undefined;
+        }
+        throw error;
+      });
+      connectionPromise = promise;
     }
     await connectionPromise;
   }
@@ -66,20 +73,28 @@ export function getMultichainClient<T extends RpcApi = DefaultRpcApi>({
       return await initializationPromise;
     }
 
-    initializationPromise = (async () => {
+    const promise = (async () => {
       await ensureConnected();
 
       // Use withRetry to handle the case where the Multichain API requests don't resolve on page load (cf. https://github.com/MetaMask/metamask-mobile/issues/16550)
       await withRetry(() =>
         transport.request({ method: 'wallet_getSession' }, { timeout: transport.warmupTimeout ?? 1_000 }),
       );
-    })();
+    })().catch((error) => {
+      // Clear the cached promise so the next call can retry, unless it was already replaced (e.g. by revokeSession)
+      if (initializationPromise === promise) {
+        initializationPromise = undefined;
+      }
+      throw error;
+    });
+    initializationPromise = promise;
 
     return await initializationPromise;
   }
 
-  // Try to connect to the transport on client creation to reduce latency when first used
-  void ensureConnected();
+  // Try to connect to the transport on client creation to reduce latency when first used.
+  // Errors are ignored here: a failed attempt is retried and surfaced by the first request.
+  ensureConnected().catch(() => undefined);
 
   return {
     createSession: async (params: CreateSessionParams<T>): Promise<SessionData> => {

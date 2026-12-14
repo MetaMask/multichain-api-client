@@ -156,4 +156,54 @@ describe('getMultichainClient', () => {
     const client = getMultichainClient({ transport: slowTransport });
     await expect(client.getSession()).rejects.toThrow('Transport request timed out');
   });
+
+  describe('initialization failures', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('should retry initialization on the next call after the warmup request fails', async () => {
+      vi.useFakeTimers();
+      let warmupShouldFail = true;
+      const request = vi.fn(async (requestData: { method: string }, options?: { timeout?: number }) => {
+        if (warmupShouldFail && options?.timeout !== undefined) {
+          throw new TransportTimeoutError();
+        }
+        return mockTransport.request(requestData);
+      }) as Transport['request'];
+      const transport: Transport = { ...mockTransport, request };
+      const client = getMultichainClient({ transport });
+
+      const firstAttempt = expect(client.getSession()).rejects.toThrow('Transport request timed out');
+      await vi.runAllTimersAsync();
+      await firstAttempt;
+
+      warmupShouldFail = false;
+      await expect(client.getSession()).resolves.toEqual(mockSession);
+    });
+
+    it('should retry connecting on the next call after the transport fails to connect', async () => {
+      const connect = vi
+        .fn<Transport['connect']>()
+        .mockRejectedValueOnce(new Error('Connection failed'))
+        .mockResolvedValue(undefined);
+      const transport: Transport = { ...mockTransport, connect, isConnected: vi.fn(() => false) };
+      const client = getMultichainClient({ transport });
+
+      await expect(client.getSession()).rejects.toThrow('Connection failed');
+      await expect(client.getSession()).resolves.toEqual(mockSession);
+      expect(connect).toHaveBeenCalledTimes(2);
+    });
+
+    it('should share a single pending initialization between concurrent callers', async () => {
+      const client = getMultichainClient({ transport: mockTransport });
+
+      await Promise.all([client.getSession(), client.getSession(), client.getSession()]);
+
+      const warmupCalls = vi
+        .mocked(mockTransport.request)
+        .mock.calls.filter(([, options]) => (options as { timeout?: number } | undefined)?.timeout === 1_000);
+      expect(warmupCalls).toHaveLength(1);
+    });
+  });
 });
