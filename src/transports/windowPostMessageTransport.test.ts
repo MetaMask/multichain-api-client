@@ -54,6 +54,25 @@ describe('WindowPostMessageTransport', () => {
     expect(transport.isConnected()).toBe(true);
   });
 
+  it('rejects all pending requests on disconnect', async () => {
+    await transport.connect();
+    vi.useFakeTimers();
+    try {
+      const onError = vi.fn();
+      transport.request({ method: 'wallet_getSession' }).catch(onError);
+      transport.request({ method: 'wallet_getSession' }, { timeout: 1000 }).catch(onError);
+
+      await transport.disconnect();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(onError).toHaveBeenCalledTimes(2);
+      expect(onError).toHaveBeenCalledWith(expect.any(TransportError));
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('should handle requests and responses', async () => {
     await transport.connect();
 

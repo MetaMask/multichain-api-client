@@ -3,6 +3,7 @@ import { getUniqueId, withTimeout } from '../helpers/utils';
 import { TransportError, TransportTimeoutError } from '../types/errors';
 import type { Transport, TransportResponse } from '../types/transport';
 import { DEFAULT_REQUEST_TIMEOUT, DEFAULT_WARMUP_TIMEOUT, REQUEST_CAIP } from './constants';
+import { type PendingRequest, rejectPendingRequests } from './pendingRequests';
 
 /**
  * Creates a transport that communicates with the MetaMask extension via Chrome's externally_connectable API
@@ -28,8 +29,9 @@ export function getExternallyConnectableTransport(
   let { extensionId } = params;
   const { defaultTimeout = DEFAULT_REQUEST_TIMEOUT, warmupTimeout = DEFAULT_WARMUP_TIMEOUT } = params;
   let chromePort: chrome.runtime.Port | undefined;
+  let connecting: Promise<void> | undefined;
   let requestId = getUniqueId();
-  const pendingRequests = new Map<number, (value: any) => void>();
+  const pendingRequests = new Map<number, PendingRequest>();
 
   /**
    * Storing notification callbacks.
@@ -47,12 +49,10 @@ export function getExternallyConnectableTransport(
     // Handle notifications (messages without id)
     if (data?.id === null || data?.id === undefined) {
       notifyCallbacks(data);
-    } else if (pendingRequests.has(data.id)) {
-      // Handle responses to requests
-      const resolve = pendingRequests.get(data.id);
+    } else {
+      const request = pendingRequests.get(data.id);
       pendingRequests.delete(data.id);
-
-      resolve?.(data);
+      request?.resolve(data);
     }
   }
 
@@ -73,52 +73,72 @@ export function getExternallyConnectableTransport(
     notificationCallbacks.clear();
   }
 
+  async function openPort() {
+    try {
+      if (!extensionId) {
+        extensionId = await detectMetamaskExtensionId();
+      }
+
+      const pendingPort = chrome.runtime.connect(extensionId);
+
+      let isActive = true;
+      pendingPort.onDisconnect.addListener(() => {
+        isActive = false;
+        if (chromePort === pendingPort) {
+          chromePort = undefined;
+          rejectPendingRequests(pendingRequests);
+        }
+      });
+
+      // let a tick for onDisconnect
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      if (!isActive) {
+        throw new Error(`No extension found with id: ${extensionId}`);
+      }
+
+      // Listen to messages from the extension
+      pendingPort.onMessage.addListener((message) => {
+        if (chromePort === pendingPort) {
+          handleMessage(message);
+        }
+      });
+
+      // Assign the port at the end to avoid race conditions
+      chromePort = pendingPort;
+    } catch (err) {
+      throw new TransportError('Failed to connect to MetaMask', err);
+    }
+  }
+
   return {
     warmupTimeout,
     connect: async () => {
-      try {
-        if (!extensionId) {
-          extensionId = await detectMetamaskExtensionId();
-        }
-
-        const pendingPort = chrome.runtime.connect(extensionId);
-
-        let isActive = true;
-        pendingPort.onDisconnect.addListener(() => {
-          console.log('[ChromeTransport] chromePort disconnected');
-          chromePort = undefined;
-          isActive = false;
-        });
-
-        // let a tick for onDisconnect
-        await new Promise((resolve) => setTimeout(resolve, 10));
-        if (!isActive) {
-          throw new Error(`No extension found with id: ${extensionId}`);
-        }
-
-        // Listen to messages from the extension
-        pendingPort.onMessage.addListener(handleMessage);
-
-        // Assign the port at the end to avoid race conditions
-        chromePort = pendingPort;
-      } catch (err) {
-        throw new TransportError('Failed to connect to MetaMask', err);
+      if (chromePort) {
+        return;
       }
+      // A second port would leave requests on the first one without a listener.
+      if (!connecting) {
+        connecting = openPort().finally(() => {
+          connecting = undefined;
+        });
+      }
+      return connecting;
     },
     disconnect: async () => {
-      if (chromePort) {
+      const port = chromePort;
+      if (port) {
+        chromePort = undefined;
+        removeAllNotificationListeners();
+        rejectPendingRequests(pendingRequests);
         try {
-          chromePort.disconnect();
-          chromePort = undefined;
-          removeAllNotificationListeners();
-          pendingRequests.clear();
+          port.disconnect();
         } catch (err) {
           console.log('[ChromeTransport] disconnect error:', err);
         }
       }
     },
     isConnected: () => chromePort !== undefined,
-    request: async <ParamsType extends Object, ReturnType extends Object>(
+    request: async <ParamsType extends Object, ReturnType extends TransportResponse>(
       params: ParamsType,
       options: { timeout?: number } = {},
     ): Promise<ReturnType> => {
@@ -136,8 +156,8 @@ export function getExternallyConnectableTransport(
 
       try {
         return await withTimeout(
-          new Promise((resolve) => {
-            pendingRequests.set(id, resolve);
+          new Promise<ReturnType>((resolve, reject) => {
+            pendingRequests.set(id, { resolve: (value) => resolve(value as ReturnType), reject });
             currentChromePort.postMessage({ type: REQUEST_CAIP, data: requestPayload });
           }),
           timeout,

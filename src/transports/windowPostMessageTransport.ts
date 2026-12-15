@@ -8,6 +8,7 @@ import {
   INPAGE,
   MULTICHAIN_SUBSTREAM_NAME,
 } from './constants';
+import { type PendingRequest, rejectPendingRequests } from './pendingRequests';
 
 /**
  * Creates a transport that communicates with the MetaMask extension via window.postMessage
@@ -27,7 +28,7 @@ export function getWindowPostMessageTransport(
 ): Transport {
   const { defaultTimeout = DEFAULT_REQUEST_TIMEOUT, warmupTimeout = DEFAULT_WARMUP_TIMEOUT } = params;
   let messageListener: ((event: MessageEvent) => void) | null = null;
-  const pendingRequests: Map<number, (value: any) => void> = new Map();
+  const pendingRequests = new Map<number, PendingRequest>();
   /**
    * Storing notification callbacks.
    * If we detect a "notification" (a message without an id) coming from the extension, we'll call each callback in here.
@@ -51,11 +52,10 @@ export function getWindowPostMessageTransport(
     if (message?.id === null || message?.id === undefined) {
       // No id => notification
       notifyCallbacks(message);
-    } else if (pendingRequests.has(message.id)) {
-      const resolve = pendingRequests.get(message.id);
+    } else {
+      const request = pendingRequests.get(message.id);
       pendingRequests.delete(message.id);
-
-      resolve?.(message);
+      request?.resolve(message);
     }
   }
 
@@ -77,7 +77,7 @@ export function getWindowPostMessageTransport(
       window.removeEventListener('message', messageListener);
       messageListener = null;
     }
-    pendingRequests.clear();
+    rejectPendingRequests(pendingRequests);
     notificationCallbacks.clear();
   }
 
@@ -105,7 +105,7 @@ export function getWindowPostMessageTransport(
     },
     disconnect,
     isConnected,
-    request: <ParamsType extends Object, ReturnType extends Object>(
+    request: <ParamsType extends Object, ReturnType extends TransportResponse>(
       params: ParamsType,
       options: { timeout?: number } = {},
     ): Promise<ReturnType> => {
@@ -122,9 +122,8 @@ export function getWindowPostMessageTransport(
       };
 
       return withTimeout<ReturnType>(
-        new Promise<ReturnType>((resolve) => {
-          // Resolve will actually get a TransportResponse<ReturnType>; we coerce at the end.
-          pendingRequests.set(id, (value) => resolve(value as ReturnType));
+        new Promise<ReturnType>((resolve, reject) => {
+          pendingRequests.set(id, { resolve: (value) => resolve(value as ReturnType), reject });
           sendRequest(request);
         }),
         timeout,
