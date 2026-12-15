@@ -78,6 +78,24 @@ describe('ExternallyConnectableTransport', () => {
     expect(mockPort.onDisconnect.addListener).toHaveBeenCalled();
   });
 
+  it('shares one port across concurrent connections', async () => {
+    await Promise.all([transport.connect(), transport.connect()]);
+    expect(mockChrome.runtime.connect).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps pending requests on the active port when connect is called again', async () => {
+    await transport.connect();
+    const reply = messageHandler;
+    const response = transport.request({ method: 'wallet_getSession' }, { timeout: 1000 });
+    mockChrome.runtime.connect.mockReturnValue({ ...mockPort });
+
+    await transport.connect();
+    reply({ data: { id: MOCK_INITIAL_REQUEST_ID, result: mockSession } });
+
+    await expect(response).resolves.toMatchObject({ result: mockSession });
+    expect(mockChrome.runtime.connect).toHaveBeenCalledTimes(1);
+  });
+
   it('should handle requests and responses', async () => {
     await transport.connect();
     const requestPromise = transport.request({
@@ -131,6 +149,46 @@ describe('ExternallyConnectableTransport', () => {
     disconnectHandler();
 
     expect(transport.isConnected()).toBe(false);
+  });
+
+  it.each(['local', 'remote'])('rejects all pending requests on a %s disconnect', async (source) => {
+    await transport.connect();
+    vi.useFakeTimers();
+    try {
+      const onError = vi.fn();
+      transport.request({ method: 'wallet_getSession' }).catch(onError);
+      transport.request({ method: 'wallet_getSession' }, { timeout: 1000 }).catch(onError);
+
+      if (source === 'remote') {
+        disconnectHandler();
+      } else {
+        await transport.disconnect();
+      }
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(onError).toHaveBeenCalledTimes(2);
+      expect(onError).toHaveBeenCalledWith(expect.any(TransportError));
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ignores late messages and disconnects from a previous port', async () => {
+    await transport.connect();
+    const oldMessage = messageHandler;
+    const oldDisconnect = disconnectHandler;
+    await transport.disconnect();
+    mockChrome.runtime.connect.mockReturnValueOnce({ ...mockPort });
+    await transport.connect();
+
+    const response = transport.request({ method: 'wallet_getSession' });
+    oldMessage({ data: { id: MOCK_INITIAL_REQUEST_ID, result: 'stale' } });
+    oldDisconnect();
+    messageHandler({ data: { id: MOCK_INITIAL_REQUEST_ID, result: mockSession } });
+
+    expect(transport.isConnected()).toBe(true);
+    await expect(response).resolves.toMatchObject({ result: mockSession });
   });
 
   it('should throw error when making request while disconnected', async () => {
