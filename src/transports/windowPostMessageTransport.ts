@@ -86,9 +86,8 @@ export function getWindowPostMessageTransport(
   return {
     warmupTimeout,
     connect: async () => {
-      // If we're already connected, reconnect
       if (isConnected()) {
-        await disconnect();
+        return;
       }
 
       // Set up message listener
