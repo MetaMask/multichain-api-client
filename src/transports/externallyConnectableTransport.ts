@@ -29,7 +29,7 @@ export function getExternallyConnectableTransport(
   let { extensionId } = params;
   const { defaultTimeout = DEFAULT_REQUEST_TIMEOUT, warmupTimeout = DEFAULT_WARMUP_TIMEOUT } = params;
   let chromePort: chrome.runtime.Port | undefined;
-  let connecting: Promise<void> | undefined;
+  let connecting: { controller: AbortController; promise: Promise<void> } | undefined;
   let requestId = getUniqueId();
   const pendingRequests = new Map<number, PendingRequest>();
 
@@ -73,10 +73,20 @@ export function getExternallyConnectableTransport(
     notificationCallbacks.clear();
   }
 
-  async function openPort() {
+  function closePort(port: chrome.runtime.Port) {
+    try {
+      port.disconnect();
+    } catch (err) {
+      console.log('[ChromeTransport] disconnect error:', err);
+    }
+  }
+
+  async function openPort(signal: AbortSignal) {
     try {
       if (!extensionId) {
-        extensionId = await detectMetamaskExtensionId();
+        const detectedId = await detectMetamaskExtensionId(signal);
+        signal.throwIfAborted();
+        extensionId = detectedId;
       }
 
       const pendingPort = chrome.runtime.connect(extensionId);
@@ -90,8 +100,20 @@ export function getExternallyConnectableTransport(
         }
       });
 
-      // let a tick for onDisconnect
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      // Give Chrome a tick to report an unavailable extension.
+      await new Promise<void>((resolve) => {
+        function finish() {
+          clearTimeout(timer);
+          signal.removeEventListener('abort', finish);
+          resolve();
+        }
+        const timer = setTimeout(finish, 10);
+        signal.addEventListener('abort', finish);
+      });
+      if (signal.aborted && isActive) {
+        closePort(pendingPort);
+      }
+      signal.throwIfAborted();
       if (!isActive) {
         throw new Error(`No extension found with id: ${extensionId}`);
       }
@@ -118,23 +140,29 @@ export function getExternallyConnectableTransport(
       }
       // A second port would leave requests on the first one without a listener.
       if (!connecting) {
-        connecting = openPort().finally(() => {
-          connecting = undefined;
+        const controller = new AbortController();
+        const promise = openPort(controller.signal).finally(() => {
+          // A retry can start before the cancelled connection settles.
+          if (connecting?.controller === controller) {
+            connecting = undefined;
+          }
         });
+        connecting = { controller, promise };
       }
-      return connecting;
+      return connecting.promise;
     },
     disconnect: async () => {
+      if (!connecting && !chromePort) {
+        return;
+      }
+      connecting?.controller.abort();
+      connecting = undefined;
       const port = chromePort;
+      chromePort = undefined;
+      removeAllNotificationListeners();
+      rejectPendingRequests(pendingRequests);
       if (port) {
-        chromePort = undefined;
-        removeAllNotificationListeners();
-        rejectPendingRequests(pendingRequests);
-        try {
-          port.disconnect();
-        } catch (err) {
-          console.log('[ChromeTransport] disconnect error:', err);
-        }
+        closePort(port);
       }
     },
     isConnected: () => chromePort !== undefined,

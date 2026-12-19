@@ -4,8 +4,19 @@ import { METAMASK_PROVIDER_STREAM_NAME } from '../transports/constants';
 /**
  * Get the MetaMask extension ID by sending a metamask_getProviderState to the content script
  */
-export async function detectMetamaskExtensionId(): Promise<string> {
+export async function detectMetamaskExtensionId(signal: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
+    function cleanup() {
+      clearTimeout(timeoutId);
+      window.removeEventListener('message', messageHandler);
+      signal.removeEventListener('abort', cancel);
+    }
+
+    function cancel() {
+      cleanup();
+      reject(signal.reason);
+    }
+
     const messageHandler = (event: MessageEvent) => {
       if (isProviderMessage(event)) {
         const data = event?.data?.data?.data;
@@ -18,17 +29,17 @@ export async function detectMetamaskExtensionId(): Promise<string> {
         else if (data?.result?.extensionId) {
           const extensionId = data?.result?.extensionId;
           resolve(extensionId);
-          window.removeEventListener('message', messageHandler);
-          clearTimeout(timeoutId);
+          cleanup();
         }
       }
     };
 
     const timeoutId = setTimeout(() => {
-      window.removeEventListener('message', messageHandler);
+      cleanup();
       reject(new Error('MetaMask extension not found'));
     }, 10000);
 
+    signal.addEventListener('abort', cancel);
     window.addEventListener('message', messageHandler);
 
     getProviderState();

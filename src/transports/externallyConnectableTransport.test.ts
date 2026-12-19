@@ -83,6 +83,63 @@ describe('ExternallyConnectableTransport', () => {
     expect(mockChrome.runtime.connect).toHaveBeenCalledTimes(1);
   });
 
+  it('stops waiting for extension detection on disconnect', async () => {
+    vi.useFakeTimers();
+    const removeEventListener = vi.fn();
+    vi.stubGlobal('window', { addEventListener: vi.fn(), removeEventListener, postMessage: vi.fn() });
+    vi.stubGlobal('location', { origin: 'http://localhost' });
+    try {
+      const client = getExternallyConnectableTransport();
+      const onError = vi.fn();
+      client.connect().catch(onError);
+      await client.disconnect();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(onError).toHaveBeenCalledWith(expect.any(TransportError));
+      expect(removeEventListener).toHaveBeenCalledWith('message', expect.any(Function));
+      expect(vi.getTimerCount()).toBe(0);
+      expect(mockChrome.runtime.connect).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it('ignores a detected extension ID if disconnected before opening the port', async () => {
+    const detect = vi
+      .spyOn(metamaskHelper, 'detectMetamaskExtensionId')
+      .mockResolvedValueOnce('old-id')
+      .mockResolvedValueOnce(testExtensionId);
+    try {
+      const client = getExternallyConnectableTransport();
+      const first = client.connect();
+      await client.disconnect();
+      await expect(first).rejects.toBeInstanceOf(TransportError);
+      await client.connect();
+
+      expect(mockChrome.runtime.connect).toHaveBeenCalledTimes(1);
+      expect(mockChrome.runtime.connect).toHaveBeenCalledWith(testExtensionId);
+      await client.disconnect();
+    } finally {
+      detect.mockRestore();
+    }
+  });
+
+  it('closes a port still connecting without interrupting a new connection', async () => {
+    const first = transport.connect();
+    await transport.disconnect();
+    const nextPort = { ...mockPort, disconnect: vi.fn() };
+    mockChrome.runtime.connect.mockReturnValueOnce(nextPort);
+    const next = transport.connect();
+
+    await expect(first).rejects.toBeInstanceOf(TransportError);
+    await Promise.all([next, transport.connect()]);
+    expect(mockPort.disconnect).toHaveBeenCalledTimes(1);
+    expect(nextPort.disconnect).not.toHaveBeenCalled();
+    expect(mockChrome.runtime.connect).toHaveBeenCalledTimes(2);
+    expect(transport.isConnected()).toBe(true);
+  });
+
   it('keeps pending requests on the active port when connect is called again', async () => {
     await transport.connect();
     const reply = messageHandler;

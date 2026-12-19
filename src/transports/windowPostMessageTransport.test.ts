@@ -338,12 +338,33 @@ describe('WindowPostMessageTransport', () => {
     });
   });
 
-  it('should handle reconnection', async () => {
-    // First connection
+  it('keeps requests and notification listeners when connect is called again', async () => {
+    await transport.connect();
+    const onNotification = vi.fn();
+    transport.onNotification(onNotification);
+    const response = transport.request({ method: 'wallet_getSession' });
+
+    await transport.connect();
+    const notification = { id: null, method: 'accountsChanged', params: ['0x123'] };
+    const reply = { id: MOCK_INITIAL_REQUEST_ID, result: mockSession };
+    for (const data of [notification, reply]) {
+      messageHandler({
+        data: { target: INPAGE, data: { name: MULTICHAIN_SUBSTREAM_NAME, data } },
+        origin: mockLocation.origin,
+      } as MessageEvent);
+    }
+
+    await expect(response).resolves.toEqual(reply);
+    expect(onNotification).toHaveBeenCalledWith(notification);
+    expect(mockWindow.addEventListener).toHaveBeenCalledTimes(1);
+    expect(mockWindow.removeEventListener).not.toHaveBeenCalled();
+  });
+
+  it('can reconnect after an explicit disconnect', async () => {
     await transport.connect();
     expect(mockWindow.addEventListener).toHaveBeenCalledTimes(1);
 
-    // Second connection should disconnect first
+    await transport.disconnect();
     await transport.connect();
     expect(mockWindow.removeEventListener).toHaveBeenCalledTimes(1);
     expect(mockWindow.addEventListener).toHaveBeenCalledTimes(2);
