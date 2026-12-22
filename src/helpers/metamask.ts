@@ -46,6 +46,10 @@ function getProviderState() {
 }
 
 function isProviderMessage(event: MessageEvent) {
+  if (!event.data || typeof event.data !== 'object') {
+    return false;
+  }
+
   const { target, data } = event.data;
   return target === INPAGE && data?.name === METAMASK_PROVIDER_STREAM_NAME && event.origin === location.origin;
 }
