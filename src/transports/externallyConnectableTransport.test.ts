@@ -3,6 +3,7 @@ import { type MockPort, mockSession } from '../../tests/mocks';
 import * as metamaskHelper from '../helpers/metamask';
 import * as utils from '../helpers/utils';
 import { TransportError } from '../types/errors';
+import { INPAGE, METAMASK_PROVIDER_STREAM_NAME } from './constants';
 import { getExternallyConnectableTransport } from './externallyConnectableTransport';
 
 const testExtensionId = 'metamask-extension-id';
@@ -69,6 +70,40 @@ describe('ExternallyConnectableTransport', () => {
     expect(mockChrome.runtime.connect).toHaveBeenCalledWith(testExtensionId);
 
     detectSpy.mockRestore();
+  });
+
+  it('should ignore messages with non-object data while detecting the extension id', async () => {
+    let detectionHandler: (event: MessageEvent) => void = () => {};
+    vi.stubGlobal('location', { origin: 'http://localhost' });
+    vi.stubGlobal('window', {
+      postMessage: vi.fn(),
+      addEventListener: vi.fn((_type: string, handler: (event: MessageEvent) => void) => {
+        detectionHandler = handler;
+      }),
+      removeEventListener: vi.fn(),
+    });
+
+    try {
+      const newTransport = getExternallyConnectableTransport({});
+      const connecting = newTransport.connect();
+
+      for (const data of [null, 'unrelated message']) {
+        expect(() => detectionHandler({ data, origin: location.origin } as MessageEvent)).not.toThrow();
+      }
+
+      // Detection still completes once the provider replies
+      detectionHandler({
+        data: {
+          target: INPAGE,
+          data: { name: METAMASK_PROVIDER_STREAM_NAME, data: { result: { extensionId: testExtensionId } } },
+        },
+        origin: location.origin,
+      } as MessageEvent);
+      await connecting;
+      expect(mockChrome.runtime.connect).toHaveBeenCalledWith(testExtensionId);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('should connect successfully', async () => {
