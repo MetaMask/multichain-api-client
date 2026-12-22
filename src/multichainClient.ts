@@ -48,6 +48,7 @@ export function getMultichainClient<T extends RpcApi = DefaultRpcApi>({
   transport: Transport;
 }): MultichainApiClient<T> {
   let initializationPromise: Promise<void> | undefined = undefined;
+  let isInitialized = false;
   let connectionPromise: Promise<void> | undefined = undefined;
 
   async function ensureConnected() {
@@ -56,12 +57,11 @@ export function getMultichainClient<T extends RpcApi = DefaultRpcApi>({
     }
 
     if (!connectionPromise) {
-      const promise = transport.connect().catch((error) => {
-        // Clear the cached promise so the next call can retry, unless it was already replaced
+      const promise = transport.connect().finally(() => {
+        // Only share the promise while connecting, so the next call can retry a failure or reconnect after a drop
         if (connectionPromise === promise) {
           connectionPromise = undefined;
         }
-        throw error;
       });
       connectionPromise = promise;
     }
@@ -69,6 +69,13 @@ export function getMultichainClient<T extends RpcApi = DefaultRpcApi>({
   }
 
   async function ensureInitialized() {
+    // The transport can drop after a successful initialization (e.g. the Chrome port closes), so start over.
+    // A pending initialization is kept: it is already connecting.
+    if (isInitialized && !transport.isConnected()) {
+      isInitialized = false;
+      initializationPromise = undefined;
+    }
+
     if (initializationPromise) {
       return await initializationPromise;
     }
@@ -80,13 +87,19 @@ export function getMultichainClient<T extends RpcApi = DefaultRpcApi>({
       await withRetry(() =>
         transport.request({ method: 'wallet_getSession' }, { timeout: transport.warmupTimeout ?? 1_000 }),
       );
-    })().catch((error) => {
-      // Clear the cached promise so the next call can retry, unless it was already replaced (e.g. by revokeSession)
-      if (initializationPromise === promise) {
-        initializationPromise = undefined;
-      }
-      throw error;
-    });
+    })()
+      .then(() => {
+        if (initializationPromise === promise) {
+          isInitialized = true;
+        }
+      })
+      .catch((error) => {
+        // Clear the cached promise so the next call can retry, unless it was already replaced (e.g. by revokeSession)
+        if (initializationPromise === promise) {
+          initializationPromise = undefined;
+        }
+        throw error;
+      });
     initializationPromise = promise;
 
     return await initializationPromise;
@@ -108,6 +121,7 @@ export function getMultichainClient<T extends RpcApi = DefaultRpcApi>({
     revokeSession: async (params?: RevokeSessionParams<T>) => {
       await ensureInitialized();
       initializationPromise = undefined;
+      isInitialized = false;
       connectionPromise = undefined;
       await request({ transport, method: 'wallet_revokeSession', params });
       await transport.disconnect();
